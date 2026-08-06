@@ -1,8 +1,13 @@
 {
   "version": 2,
-  "dgSpecHash": "R4WzSdZeGnA=",
+  "dgSpecHash": "k37isxANSb8=",
   "success": true,
   "projectFilePath": "D:\\Users\\Home\\Projects\\calculator\\calculator.csproj",
-  "expectedPackageFiles": [],
+  "expectedPackageFiles": [
+    "D:\\NuGetPackages\\microsoft.net.illink.tasks\\10.0.10\\microsoft.net.illink.tasks.10.0.10.nupkg.sha512",
+    "D:\\NuGetPackages\\microsoft.netcore.app.runtime.win-x64\\10.0.10\\microsoft.netcore.app.runtime.win-x64.10.0.10.nupkg.sha512",
+    "D:\\NuGetPackages\\microsoft.windowsdesktop.app.runtime.win-x64\\10.0.10\\microsoft.windowsdesktop.app.runtime.win-x64.10.0.10.nupkg.sha512",
+    "D:\\NuGetPackages\\microsoft.aspnetcore.app.runtime.win-x64\\10.0.10\\microsoft.aspnetcore.app.runtime.win-x64.10.0.10.nupkg.sha512"
+  ],
   "logs": []
 }
