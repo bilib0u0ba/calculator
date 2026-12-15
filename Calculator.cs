@@ -185,7 +185,7 @@ public class Calculator
         var output = new List<Token>();
         var ops = new Stack<Token>();
         var frames = new Stack<Frame>();
-        Token prev = null;
+        Token? prev = null;
 
         void MarkArg() { if (frames.Count > 0) frames.Peek().HasArg = true; }
 
