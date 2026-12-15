@@ -1,32 +1,55 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using sigma;
+
 
 namespace calculator;
+
+enum TokenType { Number, Ident, Var, Func, Op, LParen, RParen, Comma }
+record Token(TokenType Type, string Text, int Arity = 0);
+class Frame { public int Commas; public bool HasArg; }
 
 /// <summary>
 /// Публичный класс калькулятора для использования в других проектах без консольного вывода
 /// </summary>
 public class Calculator
 {
+    static readonly Dictionary<string, (int Prec, bool Right)> Ops = new()
+    {
+        ["+"] = (1, false), ["-"] = (1, false),
+        ["*"] = (2, false), ["/"] = (2, false),
+        ["neg"] = (3, true), ["^"] = (4, true),
+        ["sqrt"] = (5, true), ["sin"] = (5, true), ["cos"] = (5, true), ["tan"] = (5, true),
+        ["ln"] = (5, true), ["lg"] = (5, true),
+        ["root"] = (5, true), ["hypot"] = (5, true), ["log"] = (5, true),
+        ["max"] = (5, true), ["min"] = (5, true),
+        ["arith"] = (5, true), ["geom"] = (5, true), ["harm"] = (5, true), ["sigma"] = (5, true)
+    };
     // Регулярное выражение для разбиения выражения на токены (числа, операторы, функции, переменные)
-    private const string TOKEN_PATTERN = @"(max|min|root|hypot|sqrt|sin|cos|tan|log|ln|lg|[A-Za-z_][A-Za-z0-9_]*|\d+\.\d+|\d+|[-+*/(),^!])";
+    private const string TOKEN_PATTERN = @"(max|min|root|hypot|sqrt|sin|cos|tan|log|ln|lg|arith|geom|harm|sigma|[A-Za-z_][A-Za-z0-9_]*|\d+\.\d+|\d+|[-+*/(),^!])";
     
     // Набор бинарных операторов: +, -, *, /, ^
-    private static readonly HashSet<string> OPERATORS = new() { "+", "-", "*", "/", "^" };
+    private static readonly HashSet<string> OPERATORS = ["+", "-", "*", "/", "^"];
     
     // Постфиксные унарные операторы (применяются после операнда): !
-    private static readonly HashSet<string> POSTFIX_OPERATORS = new() { "!" };
+    private static readonly HashSet<string> POSTFIX_OPERATORS = ["!"];
     
     // Унарные функции (принимают один аргумент): sqrt, sin, cos, tan, ln, lg
-    private static readonly HashSet<string> UNARY_FUNCTIONS = new() { "sqrt", "sin", "cos", "tan", "ln", "lg" };
+    private static readonly HashSet<string> UNARY_FUNCTIONS = ["sqrt", "sin", "cos", "tan", "ln", "lg"];
     
-    // Бинарные функции (принимают два аргумента): max, min, root, hypot, log
-    private static readonly HashSet<string> BINARY_FUNCTIONS = new() { "max", "min", "root", "hypot", "log" };
+    // Бинарные функции (принимают два аргумента): root, hypot, log
+    private static readonly HashSet<string> BINARY_FUNCTIONS = ["root", "hypot", "log"];
+    
+    // N-арные функции (принимают n аргументов): max, min, arith, geom, harm, sigma
+    private static readonly HashSet<string> N_ARY_FUNCTIONS = ["max", "min", "arith", "geom", "harm", "sigma"]; 
     
     // Объединённый набор всех функций (исключая постфиксные операторы которые обрабатываются отдельно)
-    private static readonly HashSet<string> ALL_FUNCTIONS = new(UNARY_FUNCTIONS.Concat(BINARY_FUNCTIONS));
+    public static readonly HashSet<string> ALL_FUNCTIONS = new(UNARY_FUNCTIONS.Concat(BINARY_FUNCTIONS).Concat(N_ARY_FUNCTIONS));
 
     // Встроенные математические константы (доступны без ввода пользователем)
     private static readonly IReadOnlyDictionary<string, decimal> CONSTANTS = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase)
@@ -61,14 +84,14 @@ public class Calculator
         try
         {
             var parser = new ExpressionParser(expression, variables);
-            var rpnExpression = parser.Parse();
-            var rpnQueue = new Queue<string>(rpnExpression.Split(' '));
-            var calculator = new RPNCalculator(rpnQueue);
+            var tokens = ExpressionParser.Tokenize(expression); // Разбиваем выражение на токены
+            var rpnList = new List<Token>(parser.ToRpn(tokens)); // Преобразуем токены в обратную польскую нотацию (RPN)
+            var calculator = new RPNCalculator(rpnList);
             return calculator.Calculate();
         }
         catch (Exception ex)
         {
-            throw new ArgumentException($"Ошибка при обработке выражения: {ex.Message} (Inner: {ex.InnerException?.Message})", nameof(expression), ex);
+            throw new ArgumentException($"Ошибка при обработке выражения 1: {ex.Message} (Inner: {ex.InnerException?.Message})", nameof(expression), ex);
         }
     }
 
@@ -98,228 +121,157 @@ public class Calculator
         try
         {
             var parser = new ExpressionParser(expression, variables);
-            rpnExpression = parser.Parse();
-            var rpnQueue = new Queue<string>(rpnExpression.Split(' '));
-            var calculator = new RPNCalculator(rpnQueue);
+            var tokens = ExpressionParser.Tokenize(expression);
+            var rpnList = new List<Token>(parser.ToRpn(tokens));
+            rpnExpression = string.Join(" ", rpnList.Select(t => t.Text)); // Формируем строку RPN для вывода
+            var calculator = new RPNCalculator(rpnList);
             return calculator.Calculate();
         }
         catch (Exception ex)
         {
             rpnExpression = "";
-            throw new ArgumentException($"Ошибка при обработке выражения: {ex.Message}", nameof(expression), ex);
+            throw new ArgumentException($"Ошибка при обработке выражения 2: {ex.Message}", nameof(expression), ex);
         }
     }
 
     /// Класс для парсинга и обработки математических выражений
-    private class ExpressionParser
+    private class ExpressionParser(string expression, IReadOnlyDictionary<string, decimal>? variables)
     {
-        private readonly string expression;
-        private readonly IReadOnlyDictionary<string, decimal> variableValues;
-        private readonly Queue<string> tokenQueue;
-        private readonly Stack<string> operatorStack;
-
-        // Конструктор инициализирует парсер с исходным выражением
-        public ExpressionParser(string expression, IReadOnlyDictionary<string, decimal>? variables)
-        {
-            this.expression = expression;
-            variableValues = variables is null
+        private readonly string expression = expression;
+        private readonly IReadOnlyDictionary<string, decimal> variableValues = variables is null
                 ? new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, decimal>(variables, StringComparer.OrdinalIgnoreCase);
-            tokenQueue = new Queue<string>();
-            operatorStack = new Stack<string>();
-        }
+        // private readonly Queue<Token> tokenQueue = new Queue<Token>();
+        private readonly Stack<Token> operatorStack = new Stack<Token>();
 
-        public string Parse()
+        public static List<Token> Tokenize(string expr)
         {
-            Tokenize();
-            var rpn = ProcessTokens();
-            return rpn;
-        }
-
-        private void Tokenize()
-        {
-            // Находим все совпадения TOKEN_PATTERN в выражении
-            MatchCollection matches = Regex.Matches(expression, TOKEN_PATTERN);
-            int currentPosition = 0;
-
-            // Добавляем найденные токены в очередь
-            foreach (Match match in matches)
+            var result = new List<Token>();
+            int i = 0;
+            while (i < expr.Length)
             {
-                if (match.Index > currentPosition)
+                char c = expr[i];
+                if (char.IsWhiteSpace(c)) { i++; continue; }
+                if (char.IsDigit(c) || c == '.')
                 {
-                    string skipped = expression.Substring(currentPosition, match.Index - currentPosition);
-                    if (!string.IsNullOrWhiteSpace(skipped))
+                    int j = i;
+                    while (j < expr.Length && (char.IsDigit(expr[j]) || expr[j] == '.')) j++;
+                    result.Add(new(TokenType.Number, expr[i..j])); i = j;
+                }
+                else if (char.IsLetter(c) || c == '_')
+                {
+                    int j = i;
+                    while (j < expr.Length && (char.IsLetterOrDigit(expr[j]) || expr[j] == '_')) j++;
+                    result.Add(new(TokenType.Ident, expr[i..j])); i = j;
+                }
+                else
+                {
+                    result.Add(c switch
                     {
-                        throw new InvalidOperationException($"Недопустимый токен '{skipped}' в позиции {currentPosition + 1}");
-                    }
-                }
-
-                tokenQueue.Enqueue(match.Value);
-                currentPosition = match.Index + match.Length;
-            }
-
-            if (currentPosition < expression.Length)
-            {
-                string tail = expression.Substring(currentPosition);
-                if (!string.IsNullOrWhiteSpace(tail))
-                {
-                    throw new InvalidOperationException($"Недопустимый токен '{tail}' в позиции {currentPosition + 1}");
-                }
-            }
-        }
-
-        private string ProcessTokens()
-        {
-            var result = new List<string>();
-            var tokens = new List<string>();
-
-            // Преобразуем очередь в список для удобства обработки
-            while (tokenQueue.Count > 0)
-            {
-                tokens.Add(tokenQueue.Dequeue());
-            }
-
-
-
-            // ЭТАП 1: Обработка унарных операторов минуса
-            // Унарный минус преобразуется путём добавления 0 перед ним: -5 становится 0-5
-            for (int i = 0; i < tokens.Count; i++)
-            {
-                string token = tokens[i];
-
-                // Минус считается унарным если:
-                // 1) Находится в начале выражения
-                // 2) Следует за другим оператором (+, -, *, /, ^)
-                // 3) Следует за открывающей скобкой (
-                // 4) Следует за названием функции (не постфиксного оператора)
-                if (token == "-" && (i == 0 || IsOperator(tokens[i - 1]) || tokens[i - 1] == "(" || (IsFunctionName(tokens[i - 1]) && !IsPostfixOperator(tokens[i - 1]))))
-                {
-                    // Вставляем 0 перед унарным минусом
-                    tokens.Insert(i, "0");
+                        '(' => new Token(TokenType.LParen, "("),
+                        ')' => new Token(TokenType.RParen, ")"),
+                        ',' => new Token(TokenType.Comma, ","),
+                        '+' or '-' or '*' or '/' or '^' => new Token(TokenType.Op, c.ToString()),
+                        _ => throw new FormatException($"Неожиданный символ '{c}'")
+                    });
                     i++;
                 }
             }
-
-            // Добавляем обработанные токены обратно в очередь
-            foreach (var token in tokens)
-            {
-                tokenQueue.Enqueue(token);
-            }
-
-            // ЭТАП 2: Алгоритм Shunting Yard для преобразования инфиксной нотации в обратную польскую нотацию (RPN)
-            while (tokenQueue.Count > 0)
-            {
-                string token = tokenQueue.Dequeue();
-
-                if (IsNumber(token))
-                {
-                    // Числа сразу добавляются в результат
-                    result.Add(token);
-                }
-                else if (IsVariableName(token))
-                {
-                    // Переменная/константа заменяется на числовое значение
-                    if (CONSTANTS.TryGetValue(token, out decimal constantValue))
-                    {
-                        result.Add(constantValue.ToString(CultureInfo.InvariantCulture));
-                    }
-                    else if (variableValues.TryGetValue(token, out decimal variableValue))
-                    {
-                        result.Add(variableValue.ToString(CultureInfo.InvariantCulture));
-                    }
-                    else
-                    {
-                        throw new InvalidOperationException($"Неизвестная переменная: {token}");
-                    }
-                }
-                else if (IsPostfixOperator(token))
-                {
-                    // Постфиксные операторы (например, факториал) добавляются в результат сразу
-                    result.Add(token);
-                }
-                else if (IsFunctionName(token))
-                {
-                    // Функции добавляются в стек операторов
-                    operatorStack.Push(token);
-                }
-                else if (token == "(")
-                {
-                    // Открывающая скобка добавляется в стек для отслеживания уровня вложенности
-                    operatorStack.Push(token);
-                }
-                else if (token == ",")
-                {
-                    // Запятая разделяет аргументы функции - нужно выполнить все операции до открывающей скобки
-                    while (operatorStack.Count > 0 && operatorStack.Peek() != "(")
-                    {
-                        result.Add(operatorStack.Pop());
-                    }
-                    // Сама запятая в результат не добавляется
-                }
-                else if (token == ")")
-                {
-                    // Закрывающая скобка: выводим операторы до открывающей скобки
-                    while (operatorStack.Count > 0 && operatorStack.Peek() != "(")
-                    {
-                        result.Add(operatorStack.Pop());
-                    }
-                    if (operatorStack.Count > 0)
-                    {
-                        operatorStack.Pop(); // Удаляем открывающую скобку
-                    }
-                    // Если на стеке осталась функция, добавляем её в результат
-                    if (operatorStack.Count > 0 && IsFunctionName(operatorStack.Peek()))
-                    {
-                        result.Add(operatorStack.Pop());
-                    }
-                }
-                else if (IsOperator(token))
-                {
-                    // Для операторов проверяем приоритет и ассоциативность
-                    // Выводим все операторы с большим или равным приоритетом
-                    while (operatorStack.Count > 0 &&
-                           operatorStack.Peek() != "(" &&
-                           !IsFunctionName(operatorStack.Peek()) &&
-                           IsOperator(operatorStack.Peek()) &&
-                           GetPrecedence(operatorStack.Peek()) >= GetPrecedence(token))
-                    {
-                        result.Add(operatorStack.Pop());
-                    }
-                    // Добавляем текущий оператор в стек
-                    operatorStack.Push(token);
-                }
-            }
-
-            // В конце добавляем все оставшиеся операторы со стека в результат
-            while (operatorStack.Count > 0)
-            {
-                result.Add(operatorStack.Pop());
-            }
-
-            return string.Join(" ", result);
+            return result;
         }
 
-        private static int GetPrecedence(string op)
+        public List<Token> ToRpn(List<Token> tokens)
         {
-            // Приоритет операции определяет порядок вычисления в выражении
-            // Больший приоритет = вычисляется раньше
-            return op switch
+        var output = new List<Token>();
+        var ops = new Stack<Token>();
+        var frames = new Stack<Frame>();
+        Token prev = null;
+
+        void MarkArg() { if (frames.Count > 0) frames.Peek().HasArg = true; }
+
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            switch (token.Type)
             {
-                // Приоритет 1: сложение и вычитание (низкий приоритет)
-                "+" or "-" => 1,
-                // Приоритет 2: умножение и деление (средний приоритет)
-                "*" or "/" => 2,
-                // Приоритет 3: возведение в степень (высокий приоритет)
-                "^" => 3,
-                // Приоритет 4: унарные функции (самый высокий приоритет)
-                "sqrt" or "sin" or "cos" or "tan" => 4,
-                // Приоритет 4: логарифмические функции (самый высокий приоритет)
-                "log" or "ln" or "lg" => 4,
-                // Приоритет 4: специальные бинарные функции (самый высокий приоритет)
-                "max" or "min" or "root" or "hypot" => 4,
-                _ => 0
-            };
+                case TokenType.Number:
+                    output.Add(token); MarkArg();
+                    break;
+
+                case TokenType.Ident:
+                    if (i + 1 < tokens.Count && tokens[i + 1].Type == TokenType.LParen)
+                        ops.Push(new Token(TokenType.Func, token.Text));      // имя функции
+                    else
+                        output.Add(new Token(TokenType.Var, token.Text));     // переменная/константа
+                    MarkArg();                                  // отметка во внешнем кадре
+                    break;
+
+                case TokenType.Op:
+                {
+                    bool unary = token.Text == "-" &&
+                        (prev == null || prev.Type is TokenType.Op or TokenType.LParen or TokenType.Comma);
+                    string name = unary ? "neg" : token.Text;
+                    int p = Ops[name].Item1;
+                    bool right = Ops[name].Item2;
+                    if (!unary)
+                        while (ops.Count > 0 && ops.Peek().Type == TokenType.Op)
+                        {
+                            var (p2, _) = Ops[ops.Peek().Text];
+                            if (p2 > p || (p2 == p && !right)) output.Add(ops.Pop());
+                            else break;
+                        }
+                    ops.Push(new Token(TokenType.Op, name));
+                    MarkArg();
+                    break;
+                }
+
+                case TokenType.LParen:
+                    ops.Push(token);
+                    if (prev?.Type == TokenType.Ident) frames.Push(new Frame()); // скобка вызова функции
+                    else MarkArg();                                    // обычная скобка
+                    break;
+
+                case TokenType.Comma:
+                {
+                    while (ops.Count > 0 && ops.Peek().Type != TokenType.LParen) output.Add(ops.Pop());
+                    if (ops.Count == 0 || frames.Count == 0)
+                        throw new FormatException("Запятая вне вызова функции");
+                    var f = frames.Peek();
+                    if (!f.HasArg) throw new FormatException("Пустой аргумент");
+                    f.Commas++;
+                    f.HasArg = false;
+                    break;
+                }
+
+                case TokenType.RParen:
+                {
+                    while (ops.Count > 0 && ops.Peek().Type != TokenType.LParen) output.Add(ops.Pop());
+                    if (ops.Count == 0) throw new FormatException("Лишняя ')'");
+                    ops.Pop(); // '('
+                    if (ops.Count > 0 && ops.Peek().Type == TokenType.Func)
+                    {
+                        var fn = ops.Pop();
+                        var f = frames.Pop();
+                        int arity;
+                        if (f.HasArg) arity = f.Commas + 1;
+                        else if (f.Commas == 0) arity = 0;       // f()
+                        else throw new FormatException("Пустой аргумент после запятой");
+                        output.Add(fn with { Arity = arity });
+                    }
+                    break;
+                }
+            }
+            prev = token;
         }
+
+        while (ops.Count > 0)
+        {
+            var o = ops.Pop();
+            if (o.Type == TokenType.LParen) throw new FormatException("Незакрытая '('");
+            output.Add(o);
+        }
+        return output;
+    }
 
         private static bool IsNumber(string token)
         {
@@ -327,34 +279,28 @@ public class Calculator
             return decimal.TryParse(token, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal value);
         }
 
-        private static bool IsOperator(string token)
+        private static bool IsOperator(Token token)
         {
             // Проверяем, является ли токен бинарным оператором
-            return OPERATORS.Contains(token);
+            return OPERATORS.Contains(token.Text);
         }
 
-        private static bool IsPostfixOperator(string token)
+        private static bool IsPostfixOperator(Token token)
         {
             // Проверяем, является ли токен постфиксным оператором (например, !)
-            return POSTFIX_OPERATORS.Contains(token);
+            return POSTFIX_OPERATORS.Contains(token.Text);
         }
 
-        private static bool IsFunctionName(string token)
+        private static bool IsFunctionName(Token token)
         {
             // Проверяем, является ли токен названием функции (унарной или бинарной), исключая постфиксные операторы
-            return ALL_FUNCTIONS.Contains(token) && !POSTFIX_OPERATORS.Contains(token);
+            return ALL_FUNCTIONS.Contains(token.Text) && !POSTFIX_OPERATORS.Contains(token.Text);
         }
 
-        private static bool IsVariableName(string token)
+        private static bool IsVariableName(Token token)
         {
             // Переменная: идентификатор, который не является именем функции
-            return Regex.IsMatch(token, @"^[A-Za-z_][A-Za-z0-9_]*$") && !IsFunctionName(token);
-        }
-
-        private static bool IsBinaryFunction(string token)
-        {
-            // Проверяем, является ли токен бинарной функцией (принимающей два аргумента)
-            return BINARY_FUNCTIONS.Contains(token);
+            return Regex.IsMatch(token.Text, @"^[A-Za-z_][A-Za-z0-9_]*$") && !IsFunctionName(token);
         }
     }
 
@@ -363,12 +309,12 @@ public class Calculator
     /// вместо "2+3" используется "2 3 +", вместо "(2+3)*4" - "2 3 + 4 *"
     private class RPNCalculator
     {
-        private readonly Queue<string> rpnQueue;
+        private readonly List<Token> rpnList;
 
-        // Конструктор инициализирует калькулятор с очередью токенов в RPN
-        public RPNCalculator(Queue<string> rpnQueue)
+        // Конструктор инициализирует калькулятор с списком токенов в RPN
+        public RPNCalculator(List<Token> rpnList)
         {
-            this.rpnQueue = rpnQueue;
+            this.rpnList = rpnList;
         }
 
         public decimal Calculate()
@@ -377,20 +323,20 @@ public class Calculator
             var stack = new Stack<decimal>();
 
             // Обработаем каждый токен из выражения в обратной польской нотации
-            while (rpnQueue.Count > 0)
+            for (int i = 0; i < rpnList.Count; i++)
             {
-                string token = rpnQueue.Dequeue();
+                Token token = rpnList[i];
 
                 // Если токен - это число, добавляем его на стек
-                if (decimal.TryParse(token, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal number))
+                if (decimal.TryParse(token.Text, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal number))
                 {
                     stack.Push(number);
                 }
                 // Если токен - постфиксный оператор (например, факториал), берём один аргумент со стека и применяем оператор
-                else if (POSTFIX_OPERATORS.Contains(token))
+                else if (POSTFIX_OPERATORS.Contains(token.Text))
                 {
                     decimal a = stack.Pop();
-                    decimal result = token switch
+                    decimal result = token.Text switch
                     {
                         // Факториал: n! = n × (n-1) × ... × 2 × 1
                         "!" => Factorial((int)a),
@@ -399,10 +345,10 @@ public class Calculator
                     stack.Push(result);
                 }
                 // Если токен - унарная функция, берём один аргумент со стека и применяем функцию
-                else if (UNARY_FUNCTIONS.Contains(token))
+                else if (UNARY_FUNCTIONS.Contains(token.Text))
                 {
                     decimal a = stack.Pop();
-                    decimal result = token switch
+                    decimal result = token.Text switch
                     {
                         // Квадратный корень: sqrt(a) = a^0.5
                         "sqrt" => (decimal)Math.Sqrt((double)a >= 0 ? (double)a : throw new InvalidOperationException("Невозможно вычислить квадратный корень из отрицательного числа")),
@@ -421,16 +367,12 @@ public class Calculator
                     stack.Push(result);
                 }
                 // Если токен - бинарная функция, берём два аргумента со стека и применяем функцию
-                else if (BINARY_FUNCTIONS.Contains(token))
+                else if (BINARY_FUNCTIONS.Contains(token.Text))
                 {
-                    decimal b = stack.Pop(); // Второй аргумент (извлекается первым из-за структуры стека)
-                    decimal a = stack.Pop(); // Первый аргумент
-                    decimal result = token switch
-                    {
-                        // Максимум: выбираем большее из двух чисел
-                        "max" => a > b ? a : b,
-                        // Минимум: выбираем меньшее из двух чисел
-                        "min" => a < b ? a : b,
+                    decimal b = stack.Pop();
+                    decimal a = stack.Pop();
+                    decimal result = token.Text switch
+                    {  
                         // Корень степени a из b: a-th root of b = b^(1/a)
                         "root" => b > 0 ? (decimal)Math.Pow((double)b, 1.0 / (double)a) : throw new InvalidOperationException("Невозможно вычислить корень из отрицательного числа"),
                         // Гипотенуза: hypot(a,b) = sqrt(a² + b²) для прямоугольного треугольника
@@ -441,12 +383,43 @@ public class Calculator
                     };
                     stack.Push(result);
                 }
+                // Если токен - n-арная функция, берём n аргументов со стека и применяем функцию
+                else if (ALL_FUNCTIONS.Contains(token.Text))
+                {        
+                    var args = new List<decimal>();         
+                    for (int j = 0; j < token.Arity; j++)
+                    {
+                        if (stack.Count == 0)
+                            throw new InvalidOperationException($"Недостаточно аргументов для функции {token.Text}");
+                        decimal arg = stack.Pop();
+                        args.Add(arg);
+                    }
+                    if (!(args.Count > 1))
+                        throw new InvalidOperationException($"Недостаточно аргументов для функции {token.Text}");
+                    decimal result = token.Text switch
+                    {
+                        // Максимум: выбираем большее из всех чисел
+                        "max" => args.Max(),
+                        // Минимум: выбираем меньшее из всех чисел
+                        "min" => args.Min(),
+                        // Среднее арифметическое: сумма всех чисел, деленная на их количество
+                        "arith" => args.Sum() / args.Count,
+                        // Среднее геометрическое: корень n-ой степени из произведения всех чисел
+                        "geom" => Mean.Geom(args),
+                        // Среднее гармоническое: количество чисел, деленное на сумму их обратных величин
+                        "harm" => Mean.Harm(args),
+                        // Среднеквадратичное отклонение: корень из среднего квадрата отклонений от квадрата среднего
+                        "sigma" => Mean.D(args),
+                        _ => throw new InvalidOperationException($"Неизвестная функция: {token}")
+                    };
+                    stack.Push(result);
+                }
                 // Если токен - бинарный оператор, берём два операнда и применяем операцию
-                else if (OPERATORS.Contains(token))
+                else if (OPERATORS.Contains(token.Text))
                 {
                     decimal b = stack.Pop(); // Второй операнд
                     decimal a = stack.Pop(); // Первый операнд
-                    decimal result = token switch
+                    decimal result = token.Text switch
                     {
                         "+" => a + b,           // Сложение
                         "-" => a - b,           // Вычитание
@@ -487,3 +460,4 @@ public class Calculator
         }
     }
 }
+

@@ -7,10 +7,10 @@ namespace calculator;
 
 class Program
 {
-    private static readonly HashSet<string> FunctionNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "max", "min", "root", "hypot", "sqrt", "sin", "cos", "tan", "log", "ln", "lg"
-    };
+    private static readonly HashSet<string> FunctionNames = Calculator.ALL_FUNCTIONS;
+    // {
+    //     "root", "hypot", "sqrt", "sin", "cos", "tan", "log", "ln", "lg", "max", "min", "arith", "geom", "harm", "sigma"
+    // };
 
     private static readonly HashSet<string> ConstantNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -58,14 +58,12 @@ class Program
                 if (string.IsNullOrWhiteSpace(input))
                 {
                     Console.WriteLine("Ошибка: выражение не введено");
-                    return;
                 }
 
                 // Перед вычислением читаем значения всех переменных из выражения.
                 var variableValues = ReadVariableValues(input);
 
-                string rpnExpr = "";
-                decimal result = Calculator.EvaluateWithRPN(input, out rpnExpr, variableValues);
+                decimal result = Calculator.EvaluateWithRPN(input, out string rpnExpr, variableValues);
 
                 // Console.WriteLine($"Промежуточный результат: {rpnExpr}");
                 Console.WriteLine($"результат: {result}");
